@@ -81,7 +81,6 @@ import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.Promise;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -696,16 +695,7 @@ public final class HttpCacheClient extends RemoteCacheClient {
   @SuppressWarnings("FutureReturnValueIgnored")
   private ListenableFuture<Void> uploadAsync(
       String key, long length, InputStream in, boolean casUpload) {
-    InputStream wrappedIn =
-        new FilterInputStream(in) {
-          @Override
-          public void close() {
-            // Ensure that the InputStream can't be closed somewhere in the Netty
-            // pipeline, so that we can support retries. The InputStream is closed in
-            // the listener block below.
-          }
-        };
-    UploadCommand upload = new UploadCommand(uri, casUpload, key, wrappedIn, length);
+    UploadCommand upload = new UploadCommand(uri, casUpload, key, in, length);
     SettableFuture<Void> result = SettableFuture.create();
     acquireUploadChannel()
         .addListener(

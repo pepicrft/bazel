@@ -46,6 +46,7 @@ final class UploadCommand {
     return hash;
   }
 
+  /** The data to upload. Must not be closed by the pipeline, as the upload may be retried. */
   public InputStream data() {
     return data;
   }

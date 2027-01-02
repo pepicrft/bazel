@@ -49,6 +49,9 @@ import com.google.devtools.build.lib.remote.options.RemoteOptions;
 import com.google.devtools.build.lib.remote.util.DigestUtil;
 import com.google.devtools.build.lib.remote.util.TracingMetadataUtils;
 import com.google.devtools.build.lib.vfs.DigestHashFunction;
+import com.google.devtools.build.lib.vfs.FileSystemUtils;
+import com.google.devtools.build.lib.vfs.JavaIoFileSystem;
+import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.SyscallCache;
 import com.google.devtools.build.remote.worker.http.InMemoryHttpCacheServerHandler;
 import com.google.devtools.common.options.Options;
@@ -110,6 +113,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
+import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -122,7 +126,9 @@ import javax.annotation.Nullable;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 import org.junit.runners.Parameterized.Parameters;
@@ -136,6 +142,8 @@ public class HttpCacheClientTest {
   private static final DigestUtil DIGEST_UTIL =
       new DigestUtil(SyscallCache.NO_CACHE, DigestHashFunction.SHA256);
   private static final Digest DIGEST = DIGEST_UTIL.computeAsUtf8("File Contents");
+
+  @Rule public final TemporaryFolder tmp = new TemporaryFolder();
 
   private RemoteActionExecutionContext remoteActionExecutionContext;
 
@@ -154,7 +162,7 @@ public class HttpCacheClientTest {
                   @Override
                   protected void initChannel(Channel ch) {
                     ch.pipeline().addLast(new HttpServerCodec());
-                    ch.pipeline().addLast(new HttpObjectAggregator(1000));
+                    ch.pipeline().addLast(new HttpObjectAggregator(32 * 1024));
                     ch.pipeline().addLast(handler);
                   }
                 });
@@ -226,7 +234,7 @@ public class HttpCacheClientTest {
                     @Override
                     protected void initChannel(Channel ch) {
                       ch.pipeline().addLast(new HttpServerCodec());
-                      ch.pipeline().addLast(new HttpObjectAggregator(1000));
+                      ch.pipeline().addLast(new HttpObjectAggregator(32 * 1024));
                       ch.pipeline().addLast(Preconditions.checkNotNull(handler));
                     }
                   });
@@ -428,6 +436,33 @@ public class HttpCacheClientTest {
       String cacheKey = "/cas/" + digest.getHash();
       assertThat(cacheContents).containsKey(cacheKey);
       assertThat(cacheContents.get(cacheKey)).isEqualTo(data.toByteArray());
+    } finally {
+      testServer.stop(server);
+    }
+  }
+
+  @Test
+  public void testUploadFile() throws Exception {
+    ServerChannel server = null;
+    try {
+      ConcurrentHashMap<String, byte[]> cacheContents = new ConcurrentHashMap<>();
+      server = testServer.start(new InMemoryHttpCacheServerHandler(cacheContents));
+      HttpCacheClient blobStore =
+          createHttpBlobStore(
+              server,
+              /* timeoutSeconds= */ 5,
+              /* creds= */ null,
+              Options.getDefaults(AuthAndTLSOptions.class));
+      byte[] data = new byte[20_001];
+      new Random(0).nextBytes(data);
+      Path file =
+          new JavaIoFileSystem(DigestHashFunction.SHA256).getPath(tmp.newFile().getAbsolutePath());
+      FileSystemUtils.writeContent(file, data);
+      Digest digest = DIGEST_UTIL.compute(data);
+
+      blobStore.uploadFile(remoteActionExecutionContext, digest, file, /* force= */ false).get();
+
+      assertThat(cacheContents.get("/cas/" + digest.getHash())).isEqualTo(data);
     } finally {
       testServer.stop(server);
     }

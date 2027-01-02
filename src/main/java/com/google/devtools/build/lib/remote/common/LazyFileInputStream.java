@@ -13,9 +13,14 @@
 // limitations under the License.
 package com.google.devtools.build.lib.remote.common;
 
+import com.google.devtools.build.lib.profiler.Profiler;
+import com.google.devtools.build.lib.profiler.ProfilerTask;
 import com.google.devtools.build.lib.vfs.Path;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.channels.FileChannel;
+import javax.annotation.Nullable;
 
 /**
  * Creates an {@link InputStream} backed by a file that isn't actually opened until the first data
@@ -32,6 +37,22 @@ public class LazyFileInputStream extends InputStream {
 
   public LazyFileInputStream(Path path) {
     this.path = path;
+  }
+
+  /**
+   * Opens the file if necessary and returns a channel for it, which is closed with this stream.
+   *
+   * <p>Returns null if the contents must be read through this stream, either because they aren't
+   * backed by a local file or because the profiler, which can't observe channel reads, is recording
+   * {@link ProfilerTask#VFS_READ}.
+   */
+  @Nullable
+  public FileChannel getChannel() throws IOException {
+    ensureOpen();
+    if (Profiler.instance().isProfiling(ProfilerTask.VFS_READ)) {
+      return null;
+    }
+    return in instanceof FileInputStream fileInputStream ? fileInputStream.getChannel() : null;
   }
 
   @Override

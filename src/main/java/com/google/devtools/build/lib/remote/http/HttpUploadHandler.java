@@ -19,6 +19,9 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.google.auth.Credentials;
 import com.google.common.collect.ImmutableList;
+import com.google.devtools.build.lib.remote.common.LazyFileInputStream;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
 import io.netty.handler.codec.http.DefaultHttpRequest;
@@ -31,9 +34,13 @@ import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
+import io.netty.handler.stream.ChunkedNioFile;
 import io.netty.handler.stream.ChunkedStream;
 import io.netty.handler.timeout.WriteTimeoutException;
 import io.netty.util.internal.StringUtil;
+import java.io.EOFException;
+import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.util.Map.Entry;
 
 /** ChannelHandler for uploads. */
@@ -141,7 +148,56 @@ final class HttpUploadHandler extends AbstractHttpHandler<FullHttpResponse> {
     return request;
   }
 
-  private HttpChunkedInput buildBody(UploadCommand msg) {
-    return new HttpChunkedInput(new ChunkedStream(msg.data()));
+  private HttpChunkedInput buildBody(UploadCommand msg) throws IOException {
+    if (msg.data() instanceof LazyFileInputStream file) {
+      FileChannel channel = file.getChannel();
+      if (channel != null) {
+        return new HttpChunkedInput(new FileBody(channel, msg.contentLength()));
+      }
+    }
+    return new HttpChunkedInput(
+        new ChunkedStream(msg.data()) {
+          @Override
+          public void close() {
+            // See UploadCommand#data.
+          }
+        });
+  }
+
+  /**
+   * Reads a file directly into Netty's buffers, whereas {@link ChunkedStream} copies every chunk
+   * through a heap array.
+   */
+  private static final class FileBody extends ChunkedNioFile {
+    private static final int CHUNK_SIZE = 8 * 1024;
+
+    FileBody(FileChannel channel, long contentLength) throws IOException {
+      super(channel, /* offset= */ 0, contentLength, CHUNK_SIZE);
+    }
+
+    @Override
+    public boolean isEndOfInput() {
+      // The superclass also reports the end of input if the channel has been closed, e.g. because
+      // the upload was cancelled. That would complete the request with a truncated body and leave
+      // the connection open. Keep reading instead, which fails and thus closes the connection.
+      return currentOffset() >= endOffset();
+    }
+
+    @Override
+    public ByteBuf readChunk(ByteBufAllocator allocator) throws Exception {
+      ByteBuf chunk = super.readChunk(allocator);
+      // Before 4.2.19, Netty returns empty chunks forever if the file has been closed or is shorter
+      // than expected, which would keep the event loop busy.
+      if (chunk != null && !chunk.isReadable()) {
+        chunk.release();
+        throw new EOFException("File closed or truncated at offset " + currentOffset());
+      }
+      return chunk;
+    }
+
+    @Override
+    public void close() {
+      // See UploadCommand#data.
+    }
   }
 }

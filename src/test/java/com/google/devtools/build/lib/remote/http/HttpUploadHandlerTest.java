@@ -15,9 +15,16 @@
 package com.google.devtools.build.lib.remote.http;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.Assert.assertThrows;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.net.HttpHeaders;
+import com.google.devtools.build.lib.remote.common.LazyFileInputStream;
+import com.google.devtools.build.lib.vfs.DigestHashFunction;
+import com.google.devtools.build.lib.vfs.FileSystemUtils;
+import com.google.devtools.build.lib.vfs.JavaIoFileSystem;
+import com.google.devtools.build.lib.vfs.Path;
+import com.google.devtools.build.lib.vfs.inmemoryfs.InMemoryFileSystem;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufUtil;
@@ -37,10 +44,15 @@ import io.netty.handler.codec.http.HttpResponseDecoder;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.channels.ClosedChannelException;
+import java.util.Arrays;
+import java.util.Random;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
@@ -50,6 +62,8 @@ import org.junit.runners.JUnit4;
 public class HttpUploadHandlerTest {
 
   private static final URI CACHE_URI = URI.create("http://storage.googleapis.com:80/cache-bucket");
+
+  @Rule public final TemporaryFolder tmp = new TemporaryFolder();
 
   /**
    * Test that uploading blobs works to both the Action Cache and the CAS. Also test that the
@@ -209,5 +223,92 @@ public class HttpUploadHandlerTest {
     assertThat(writePromise.cause())
         .hasCauseThat()
         .isInstanceOf(PrematureChannelClosureException.class);
+  }
+
+  @Test
+  public void fileUpload_sendsContentLengthBytes() throws Exception {
+    Path onDisk =
+        new JavaIoFileSystem(DigestHashFunction.SHA256).getPath(tmp.getRoot().getAbsolutePath());
+    Path inMemory = new InMemoryFileSystem(DigestHashFunction.SHA256).getPath("/");
+    byte[] contents = new byte[20_001];
+    new Random(0).nextBytes(contents);
+
+    for (Path dir : ImmutableList.of(onDisk, inMemory)) {
+      for (int size : new int[] {0, 1, 8192, 20_001}) {
+        byte[] expected = Arrays.copyOf(contents, size);
+        Path file = dir.getChild("file" + size);
+        FileSystemUtils.writeContent(file, expected);
+
+        try (LazyFileInputStream data = new LazyFileInputStream(file)) {
+          assertThat(readAll(startUpload(data, size))).isEqualTo(expected);
+        }
+      }
+    }
+  }
+
+  @Test
+  public void fileUpload_fileClosedMidway_failsInsteadOfTruncating() throws Exception {
+    Path file = createFileOnDisk(20_000);
+    LazyFileInputStream data = new LazyFileInputStream(file);
+    HttpChunkedInput content = startUpload(data, 20_000);
+    content.readChunk(ByteBufAllocator.DEFAULT).release();
+
+    data.close();
+
+    assertThat(content.isEndOfInput()).isFalse();
+    assertThrows(IOException.class, () -> content.readChunk(ByteBufAllocator.DEFAULT));
+  }
+
+  @Test
+  public void fileUpload_fileShorterThanContentLength_fails() throws Exception {
+    Path file = createFileOnDisk(100);
+    try (LazyFileInputStream data = new LazyFileInputStream(file)) {
+      HttpChunkedInput content = startUpload(data, 101);
+
+      assertThrows(IOException.class, () -> readAll(content));
+    }
+  }
+
+  @Test
+  public void fileUpload_missingFile_failsWithoutSendingRequest() {
+    Path file =
+        new JavaIoFileSystem(DigestHashFunction.SHA256)
+            .getPath(tmp.getRoot().getAbsolutePath())
+            .getChild("missing");
+    EmbeddedChannel ch = new EmbeddedChannel(new HttpUploadHandler(null, ImmutableList.of()));
+    ChannelPromise writePromise = ch.newPromise();
+
+    ch.writeOneOutbound(
+        new UploadCommand(CACHE_URI, true, "abcdef", new LazyFileInputStream(file), 5),
+        writePromise);
+
+    assertThat(writePromise.cause()).isInstanceOf(IOException.class);
+    assertThat(ch.<Object>readOutbound()).isNull();
+    assertThat(ch.isOpen()).isTrue();
+  }
+
+  private Path createFileOnDisk(int size) throws IOException {
+    Path file =
+        new JavaIoFileSystem(DigestHashFunction.SHA256).getPath(tmp.newFile().getAbsolutePath());
+    FileSystemUtils.writeContent(file, new byte[size]);
+    return file;
+  }
+
+  private static HttpChunkedInput startUpload(LazyFileInputStream data, long contentLength) {
+    EmbeddedChannel ch = new EmbeddedChannel(new HttpUploadHandler(null, ImmutableList.of()));
+    ch.writeOneOutbound(
+        new UploadCommand(CACHE_URI, true, "abcdef", data, contentLength), ch.newPromise());
+    assertThat(ch.<Object>readOutbound()).isInstanceOf(HttpRequest.class);
+    return ch.readOutbound();
+  }
+
+  private static byte[] readAll(HttpChunkedInput content) throws Exception {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    while (!content.isEndOfInput()) {
+      ByteBuf chunk = content.readChunk(ByteBufAllocator.DEFAULT).content();
+      chunk.readBytes(out, chunk.readableBytes());
+      chunk.release();
+    }
+    return out.toByteArray();
   }
 }
